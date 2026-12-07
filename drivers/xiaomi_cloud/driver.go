@@ -189,7 +189,7 @@ func (d *XiaomiCloud) Move(ctx context.Context, srcObj, dstDir model.Obj) error 
 	return nil
 }
 
-func (d *XiaomiCloud) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
+func (d *XiaomiCloud) Rename(ctx context.Context, srcObj model.Obj, newName string) (model.Obj, error) {
 	apiURL := fmt.Sprintf("%s%s/records/rename", baseURL, apiPrefix)
 
 	err := d.request(ctx, apiURL, http.MethodPost, func(req *resty.Request, serviceToken string) {
@@ -202,11 +202,12 @@ func (d *XiaomiCloud) Rename(ctx context.Context, srcObj model.Obj, newName stri
 	}, nil)
 
 	if err != nil {
-		return normalizeError(err)
+		return nil, normalizeError(err)
 	}
 	d.renameRecentFile(srcObj.GetID(), newName)
 
-	return nil
+	// 云盘改名保留文件 ID，覆盖上传可以直接按 ID 清理或恢复旧文件。
+	return &model.ObjWrapName{Name: newName, Obj: srcObj}, nil
 }
 
 func (d *XiaomiCloud) Copy(_ context.Context, _, _ model.Obj) error {

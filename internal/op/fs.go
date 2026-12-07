@@ -6,6 +6,7 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -16,6 +17,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/time/rate"
@@ -471,26 +473,36 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	if err != nil {
 		return errors.WithMessage(err, "failed to get src object")
 	}
+	_, err = renameObject(ctx, storage, stdpath.Dir(srcPath), srcRawObj, dstName)
+	return err
+}
+
+// renameObject 返回驱动提供的改名后对象。仅返回错误的驱动仍需按路径重新查找。
+func renameObject(ctx context.Context, storage driver.Driver, dirPath string, srcRawObj model.Obj, dstName string) (model.Obj, error) {
 	if model.ObjHasMask(srcRawObj, model.NoRename) {
-		return errors.WithStack(errs.PermissionDenied)
+		return nil, errors.WithStack(errs.PermissionDenied)
 	}
 	oldName := srcRawObj.GetName()
 	srcObj := model.UnwrapObjName(srcRawObj)
 
 	var newObj model.Obj
+	var err error
 	switch s := storage.(type) {
 	case driver.RenameResult:
 		newObj, err = s.Rename(ctx, srcObj, dstName)
 	case driver.Rename:
 		err = s.Rename(ctx, srcObj, dstName)
 	default:
-		return errs.NotImplement
+		return nil, errs.NotImplement
 	}
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 
-	dirKey := Key(storage, stdpath.Dir(srcPath))
+	if newObj != nil {
+		newObj = wrapObjName(storage, newObj)
+	}
+	dirKey := Key(storage, dirPath)
 	if !srcRawObj.IsDir() {
 		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, oldName))
 		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, dstName))
@@ -500,24 +512,23 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 			if srcRawObj.IsDir() {
 				Cache.deleteDirectoryTree(stdpath.Join(dirKey, oldName))
 			}
-			if newObj == nil {
-				newObj = &model.ObjWrapMask{Obj: &model.ObjWrapName{Name: dstName, Obj: srcObj}, Mask: model.Temp}
+			cachedObj := newObj
+			if cachedObj == nil {
+				cachedObj = wrapObjName(storage, &model.ObjWrapMask{Obj: &model.ObjWrapName{Name: dstName, Obj: srcObj}, Mask: model.Temp})
 			}
-			newObj = wrapObjName(storage, newObj)
-			cache.UpdateObject(oldName, newObj)
+			cache.UpdateObject(oldName, cachedObj)
 		}
 	}
 
 	if ctx.Value(conf.SkipHookKey) != nil || !needHandleObjsUpdateHook() {
-		return nil
+		return newObj, nil
 	}
-	dstDirPath := stdpath.Dir(srcPath)
 	if !srcObj.IsDir() {
-		go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
+		go objsUpdateHook(context.WithoutCancel(ctx), storage, dirPath, false)
 	} else {
-		go objsUpdateHook(context.WithoutCancel(ctx), storage, stdpath.Join(dstDirPath, srcObj.GetName()), true)
+		go objsUpdateHook(context.WithoutCancel(ctx), storage, stdpath.Join(dirPath, srcObj.GetName()), true)
 	}
-	return nil
+	return newObj, nil
 }
 
 // Copy Just copy file[s] in a storage
@@ -602,22 +613,26 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 		}
 		return errors.WithMessage(err, "failed to get object")
 	}
+	return removeObject(ctx, storage, stdpath.Dir(path), rawObj)
+}
+
+func removeObject(ctx context.Context, storage driver.Driver, dirPath string, rawObj model.Obj) error {
 	if model.ObjHasMask(rawObj, model.NoRemove) {
 		return errors.WithStack(errs.PermissionDenied)
 	}
-	dirPath := stdpath.Dir(path)
 
-	switch s := storage.(type) {
-	case driver.Remove:
-		err = s.Remove(ctx, model.UnwrapObjName(rawObj))
-		if err == nil {
-			Cache.removeDirectoryObject(storage, dirPath, rawObj)
-		}
-	default:
+	s, ok := storage.(driver.Remove)
+	if !ok {
 		return errs.NotImplement
+	}
+	err := s.Remove(ctx, model.UnwrapObjName(rawObj))
+	if err == nil {
+		Cache.removeDirectoryObject(storage, dirPath, rawObj)
 	}
 	return errors.WithStack(err)
 }
+
+var overwriteUploads sync.Map // 目标路径 -> 本次写入完成时关闭的通道
 
 func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) error {
 	defer func() {
@@ -637,23 +652,73 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	// if file exist and size = 0, delete it
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
-	tempName := file.GetName() + ".openlist_to_delete"
-	tempPath := stdpath.Join(dstDirPath, tempName)
-	fi, err := GetUnwrap(ctx, storage, dstPath)
+	noOverwrite := storage.Config().NoOverwriteUpload
+	if noOverwrite {
+		// 同一路径的 PUT 必须等到旧文件清理或恢复后，才能再次读取目标对象。
+		key := Key(storage, dstPath)
+		done := make(chan struct{})
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			active, loaded := overwriteUploads.LoadOrStore(key, done)
+			if !loaded {
+				break
+			}
+			select {
+			case <-active.(chan struct{}):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		defer func() {
+			overwriteUploads.Delete(key)
+			close(done)
+		}()
+	}
+	uploaded := false
+	fi, err := Get(ctx, storage, dstPath, true)
 	if err == nil {
 		if fi.GetSize() == 0 {
 			err = Remove(ctx, storage, dstPath)
 			if err != nil {
 				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
 			}
-		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
-			// try to rename old obj
-			err = Rename(ctx, storage, dstPath, tempName)
+		} else if noOverwrite && ctx.Value(conf.SkipNoOverwriteKey) == nil {
+			tempName := "openlist-" + uuid.NewString() + ".openlist_to_delete"
+			staged, err := renameObject(ctx, storage, dstDirPath, fi, tempName)
 			if err != nil {
 				return err
 			}
+			tempPath := stdpath.Join(dstDirPath, tempName)
+			defer func() {
+				// 请求中断后也要尝试恢复原文件，清理时优先使用驱动返回的对象身份。
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+				defer cancel()
+				if !uploaded {
+					var restoreErr error
+					if staged != nil {
+						_, restoreErr = renameObject(cleanupCtx, storage, dstDirPath, staged, model.UnwrapObjName(fi).GetName())
+					} else {
+						restoreErr = Rename(cleanupCtx, storage, tempPath, model.UnwrapObjName(fi).GetName())
+					}
+					if restoreErr != nil {
+						log.WithError(restoreErr).Errorf("failed to restore %q from %q", Key(storage, dstPath), Key(storage, tempPath))
+					}
+					return
+				}
+				var removeErr error
+				if staged != nil {
+					removeErr = removeObject(cleanupCtx, storage, dstDirPath, staged)
+				} else {
+					removeErr = Remove(cleanupCtx, storage, tempPath)
+				}
+				if removeErr != nil {
+					log.WithError(removeErr).Warnf("uploaded %q but failed to remove staged file %q", Key(storage, dstPath), Key(storage, tempPath))
+				}
+			}()
 		} else {
-			file.SetExist(fi)
+			file.SetExist(model.UnwrapObjName(fi))
 		}
 	}
 	err = MakeDir(ctx, storage, dstDirPath)
@@ -688,7 +753,8 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	default:
 		return errs.NotImplement
 	}
-	if err == nil {
+	uploaded = err == nil
+	if uploaded {
 		Cache.linkCache.DeleteKey(Key(storage, dstPath))
 		if !storage.Config().NoCache {
 			if cache, exist := Cache.dirCache.Get(Key(storage, dstDirPath)); exist {
@@ -711,18 +777,6 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		}
 	}
 	log.Debugf("put file [%s] done", file.GetName())
-	if storage.Config().NoOverwriteUpload && fi != nil && fi.GetSize() > 0 {
-		if err != nil {
-			// upload failed, recover old obj
-			err := Rename(ctx, storage, tempPath, file.GetName())
-			if err != nil {
-				log.Errorf("failed recover old obj: %+v", err)
-			}
-		} else {
-			// upload success, remove old obj
-			err = Remove(ctx, storage, tempPath)
-		}
-	}
 	return errors.WithStack(err)
 }
 
